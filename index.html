@@ -1,0 +1,498 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Emotion Filter</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; overflow: hidden; background: #f0f0f0; }
+    canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+    #camBtn {
+      position: fixed;
+      top: 16px;
+      right: 16px;
+      z-index: 10;
+      background: rgba(255,255,255,0.72);
+      border: 1px solid rgba(0,0,0,0.10);
+      border-radius: 8px;
+      padding: 8px 15px;
+      font: 500 12px "Helvetica Neue", Helvetica, Arial, sans-serif;
+      color: #444;
+      cursor: pointer;
+      backdrop-filter: blur(8px);
+      letter-spacing: 0.03em;
+      user-select: none;
+      transition: background 0.15s;
+    }
+    #camBtn:hover { background: rgba(255,255,255,0.92); }
+  </style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<button id="camBtn">⊕ Free Camera</button>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls }  from 'three/addons/controls/OrbitControls.js';
+import { FontLoader }     from 'three/addons/loaders/FontLoader.js';
+import { TextGeometry }   from 'three/addons/geometries/TextGeometry.js';
+
+// ── Word pools ────────────────────────────────────────────────────────────────
+const POS = [
+  'Hope','Joy','Love','Calm','Peace','Kind','Brave','Warm',
+  'Grateful','Serene','Trust','Growth','Heal','Smile','Light',
+  'Wonder','Strength','Free','Clarity','Bliss','Tender','Open'
+];
+const NEG = [
+  'Hate','Fear','Doubt','Anger','Guilt','Lonely','Stress','Worry',
+  'Anxious','Sad','Tired','Lost','Pain','Regret','Envy','Shame',
+  'Bitter','Hollow','Numb','Dread','Heavy','Void'
+];
+
+// ── Config ────────────────────────────────────────────────────────────────────
+const BOX_W       = 6.0;   // width  (x)
+const BOX_D       = 3.2;   // depth  (z)
+const BOX_H       = 9.0;   // height (y)
+const BOX_CY      = -1.5;  // centre Y
+const BOX_BOT     = BOX_CY - BOX_H / 2;
+const FLOOR_Y     = BOX_BOT + 0.12;
+const SPAWN_Y     = 8.2;
+const GRAVITY     = 0.0007;
+const VTERM       = -0.016;
+const VSTART      = -0.005;
+const MAX_FALLING = 7;
+
+// ── Renderer / Scene ──────────────────────────────────────────────────────────
+const cv = document.getElementById('c');
+const renderer = new THREE.WebGLRenderer({ canvas: cv, antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0xf0f0f0);
+scene.fog = new THREE.Fog(0xf0f0f0, 26, 44);
+
+const cam = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.1, 100);
+cam.position.set(0, 2.5, 20);
+cam.lookAt(0, -1.5, 0);
+
+// ── Camera controls (top-right toggle) ───────────────────────────────────────
+const controls = new OrbitControls(cam, cv);
+controls.target.set(0, -1.5, 0);
+controls.enableDamping  = true;
+controls.dampingFactor  = 0.06;
+controls.enabled        = false;   // start locked — word-sort mode
+controls.update();
+
+document.getElementById('camBtn').addEventListener('click', () => {
+  controls.enabled = !controls.enabled;
+  document.getElementById('camBtn').textContent =
+    controls.enabled ? '⊗ Lock Camera' : '⊕ Free Camera';
+});
+
+// ── Lights ────────────────────────────────────────────────────────────────────
+scene.add(new THREE.AmbientLight(0xffffff, 1.6));
+const sun = new THREE.DirectionalLight(0xffffff, 0.8);
+sun.position.set(5, 12, 8);
+sun.castShadow = true;
+sun.shadow.mapSize.set(1024, 1024);
+sun.shadow.camera.left   = -11;
+sun.shadow.camera.right  =  11;
+sun.shadow.camera.top    =  11;
+sun.shadow.camera.bottom = -11;
+sun.shadow.camera.near   = 1;
+sun.shadow.camera.far    = 44;
+sun.shadow.camera.updateProjectionMatrix();
+scene.add(sun);
+const fillLight = new THREE.PointLight(0xaabbff, 0.5, 30);
+fillLight.position.set(-5, 4, 7);
+scene.add(fillLight);
+
+// ── Glass Box (open-top square prism) ────────────────────────────────────────
+const boxGroup = new THREE.Group();
+boxGroup.position.y = BOX_CY;
+
+const hw = BOX_W / 2, hd = BOX_D / 2;   // half-widths
+
+// Glass panel material — standard (no env-map needed)
+const panelMat = new THREE.MeshStandardMaterial({
+  color: 0xc8dff5, transparent: true, opacity: 0.18,
+  roughness: 0.06, metalness: 0,
+  side: THREE.DoubleSide, depthWrite: false,
+});
+
+// Front + back panels (face camera)
+[-hd, hd].forEach(z => {
+  const p = new THREE.Mesh(new THREE.PlaneGeometry(BOX_W, BOX_H), panelMat);
+  p.position.z = z;
+  boxGroup.add(p);
+});
+
+// Left + right panels
+[-hw, hw].forEach(x => {
+  const p = new THREE.Mesh(new THREE.PlaneGeometry(BOX_D, BOX_H), panelMat);
+  p.rotation.y = Math.PI / 2;
+  p.position.x = x;
+  boxGroup.add(p);
+});
+
+// Edge strut material
+const strutMat = new THREE.MeshStandardMaterial({
+  color: 0x88b0cc, roughness: 0.18, metalness: 0.22,
+  transparent: true, opacity: 0.75,
+});
+
+// 4 vertical corner struts
+[[-hw, -hd], [hw, -hd], [-hw, hd], [hw, hd]].forEach(([x, z]) => {
+  const s = new THREE.Mesh(new THREE.BoxGeometry(0.06, BOX_H, 0.06), strutMat);
+  s.position.set(x, 0, z);
+  boxGroup.add(s);
+});
+
+// Top frame bars
+const topFrameMat = new THREE.MeshStandardMaterial({ color: 0x9bbfd8, roughness: 0.18, metalness: 0.25 });
+const ty = BOX_H / 2, by = -BOX_H / 2;
+
+[ty, by].forEach(y => {
+  // along X
+  [-hd, hd].forEach(z => {
+    const b = new THREE.Mesh(new THREE.BoxGeometry(BOX_W, 0.06, 0.06), topFrameMat);
+    b.position.set(0, y, z);
+    boxGroup.add(b);
+  });
+  // along Z
+  [-hw, hw].forEach(x => {
+    const b = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.06, BOX_D), topFrameMat);
+    b.position.set(x, y, 0);
+    boxGroup.add(b);
+  });
+});
+
+// Positive zone floor (inside bottom — green tint)
+const posFloor = new THREE.Mesh(
+  new THREE.PlaneGeometry(BOX_W - 0.2, BOX_D - 0.2),
+  new THREE.MeshBasicMaterial({
+    color: 0x7dd8a8, transparent: true, opacity: 0.28,
+    side: THREE.DoubleSide, depthWrite: false,
+  })
+);
+posFloor.rotation.x = -Math.PI / 2;
+posFloor.position.y = by + 0.08;
+boxGroup.add(posFloor);
+scene.add(boxGroup);
+
+// Negative zone ring outside the box (red tint)
+const negFloor = new THREE.Mesh(
+  new THREE.PlaneGeometry(26, 26),
+  new THREE.MeshBasicMaterial({
+    color: 0xf0e0e0, transparent: true, opacity: 0.22,
+    side: THREE.DoubleSide, depthWrite: false,
+  })
+);
+negFloor.rotation.x = -Math.PI / 2;
+negFloor.position.set(0, FLOOR_Y - 0.2, 0);
+scene.add(negFloor);
+
+// ── 3D Text word factory ──────────────────────────────────────────────────────
+let font = null;
+const hitMeshes = new Map();   // hitBox Mesh → word Group
+
+function makeWord3D(text, isPos) {
+  const group = new THREE.Group();
+
+  const geo = new TextGeometry(text, {
+    font,
+    size:           0.46,
+    depth:          0.11,
+    curveSegments:  5,
+    bevelEnabled:   true,
+    bevelThickness: 0.016,
+    bevelSize:      0.009,
+    bevelSegments:  2,
+  });
+  geo.computeBoundingBox();
+  geo.center();
+
+  const mat = new THREE.MeshStandardMaterial({
+    color:     isPos ? 0x1b4d30 : 0x5a1515,
+    roughness: 0.32,
+    metalness: 0.08,
+  });
+
+  const textMesh = new THREE.Mesh(geo, mat);
+  textMesh.castShadow = true;
+  group.add(textMesh);
+  group.userData.textMesh = textMesh;
+  group.userData.isPos    = isPos;
+
+  // Invisible hit box for mouse picking (material.visible = false)
+  const bb  = geo.boundingBox;
+  const hw  = bb.max.x - bb.min.x + 0.55;
+  const hh  = bb.max.y - bb.min.y + 0.55;
+  const hitBox = new THREE.Mesh(
+    new THREE.BoxGeometry(hw, hh, 0.7),
+    new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false })
+  );
+  group.add(hitBox);
+  hitMeshes.set(hitBox, group);
+  group.userData.hitBox = hitBox;
+
+  // Slight random Y tilt so 3D depth reads clearly
+  group.rotation.y = (Math.random() - 0.5) * 0.28;
+
+  return group;
+}
+
+// ── Word system ────────────────────────────────────────────────────────────────
+const falling = [];
+const settled = [];
+
+function spawnWord() {
+  if (falling.length >= MAX_FALLING || !font) return;
+  const isPos = Math.random() > 0.48;
+  const pool  = isPos ? POS : NEG;
+  const text  = pool[Math.floor(Math.random() * pool.length)];
+  const g     = makeWord3D(text, isPos);
+  g.position.set(
+    (Math.random() - 0.5) * (BOX_W * 0.82),  // within box width
+    SPAWN_Y,
+    (Math.random() - 0.5) * (BOX_D * 0.75)   // within box depth
+  );
+  g.userData.vy       = VSTART - Math.random() * 0.003;
+  g.userData.dragging = false;
+  scene.add(g);
+  falling.push(g);
+}
+
+function removeMesh(g) {
+  scene.remove(g);
+  if (g.userData.hitBox) hitMeshes.delete(g.userData.hitBox);
+  g.traverse(c => {
+    c.geometry?.dispose();
+    if (c.material) {
+      if (Array.isArray(c.material)) c.material.forEach(m => m.dispose());
+      else c.material.dispose();
+    }
+  });
+}
+
+function land(g) {
+  const inside = Math.abs(g.position.x) < BOX_W / 2 && Math.abs(g.position.z) < BOX_D / 2;
+  g.position.y     = FLOOR_Y + 0.12;
+  g.userData.vy    = 0;
+  const tm = g.userData.textMesh;
+  if (tm) {
+    tm.material          = tm.material.clone();
+    tm.material.transparent = true;
+    tm.material.opacity  = 0.42;
+  }
+  burst(g.position.clone(), inside);
+  const idx = falling.indexOf(g);
+  if (idx > -1) falling.splice(idx, 1);
+  settled.push({ mesh: g, age: 0, fadeAfter: 7 });
+}
+
+// ── Particles ──────────────────────────────────────────────────────────────────
+const ptcls = [];
+
+function burst(pos, isPos) {
+  const col = isPos ? 0x3aaa6e : 0xaa3a3a;
+  for (let i = 0; i < 9; i++) {
+    const pm = new THREE.Mesh(
+      new THREE.SphereGeometry(0.06, 5, 5),
+      new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.85, depthWrite: false })
+    );
+    pm.position.copy(pos);
+    const a  = Math.random() * Math.PI * 2;
+    const sp = 0.04 + Math.random() * 0.085;
+    pm.userData = {
+      vx: Math.cos(a) * sp, vy: 0.05 + Math.random() * 0.09,
+      vz: (Math.random() - 0.5) * sp, life: 1,
+    };
+    scene.add(pm);
+    ptcls.push(pm);
+  }
+}
+
+// ── Transformation (negative → positive) ─────────────────────────────────────
+function transformWord(g) {
+  const tm = g.userData.textMesh;
+  if (tm) {
+    tm.material = tm.material.clone();
+    tm.material.color.setHex(0x1b4d30);
+  }
+  g.userData.isPos = true;
+  burst(g.position.clone(), true);
+  return g;
+}
+
+// ── Interaction ────────────────────────────────────────────────────────────────
+const rc     = new THREE.Raycaster();
+const dPlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
+const dOff   = new THREE.Vector2();
+let dragW = null, hoverW = null;
+
+function toNDC(cx, cy) {
+  const r = cv.getBoundingClientRect();
+  return new THREE.Vector2(
+    ((cx - r.left) / r.width)  * 2 - 1,
+    -((cy - r.top)  / r.height) * 2 + 1
+  );
+}
+
+function pickGroup(cx, cy) {
+  rc.setFromCamera(toNDC(cx, cy), cam);
+  const hits = rc.intersectObjects([...hitMeshes.keys()]);
+  return hits.length ? hitMeshes.get(hits[0].object) : null;
+}
+
+function pDown(cx, cy) {
+  if (controls.enabled) return;
+  const g = pickGroup(cx, cy);
+  if (!g || !falling.includes(g)) return;
+  dragW = g;
+  dragW.userData.dragging = true;
+  dPlane.set(new THREE.Vector3(0, 0, 1), -dragW.position.z);
+  rc.setFromCamera(toNDC(cx, cy), cam);
+  const hit = new THREE.Vector3();
+  rc.ray.intersectPlane(dPlane, hit);
+  dOff.set(hit.x - dragW.position.x, hit.y - dragW.position.y);
+  cv.style.cursor = 'grabbing';
+}
+
+function pMove(cx, cy) {
+  if (controls.enabled) return;
+  rc.setFromCamera(toNDC(cx, cy), cam);
+
+  if (dragW) {
+    const hit = new THREE.Vector3();
+    dPlane.constant = -dragW.position.z;
+    if (rc.ray.intersectPlane(dPlane, hit)) {
+      dragW.position.x = hit.x - dOff.x;
+      dragW.position.y = hit.y - dOff.y;
+    }
+    return;
+  }
+
+  const g = pickGroup(cx, cy);
+  if (hoverW && hoverW !== g) {
+    hoverW.scale.setScalar(1);
+    hoverW = null;
+    cv.style.cursor = 'default';
+  }
+  if (g && falling.includes(g) && g !== hoverW) {
+    hoverW = g;
+    g.scale.setScalar(1.08);
+    cv.style.cursor = 'grab';
+  }
+}
+
+function pUp() {
+  if (!dragW) return;
+  if (!dragW.userData.isPos && Math.abs(dragW.position.x) < BOX_W / 2 && Math.abs(dragW.position.z) < BOX_D / 2) {
+    transformWord(dragW);
+  }
+  dragW.userData.dragging = false;
+  dragW = null;
+  cv.style.cursor = hoverW ? 'grab' : 'default';
+}
+
+cv.addEventListener('mousemove',  e => pMove(e.clientX, e.clientY));
+cv.addEventListener('mousedown',  e => pDown(e.clientX, e.clientY));
+cv.addEventListener('mouseup',    pUp);
+cv.addEventListener('touchmove',  e => { e.preventDefault(); pMove(e.touches[0].clientX, e.touches[0].clientY); }, { passive: false });
+cv.addEventListener('touchstart', e => pDown(e.touches[0].clientX, e.touches[0].clientY));
+cv.addEventListener('touchend',   pUp);
+
+// ── Physics / update tick ─────────────────────────────────────────────────────
+const clock = new THREE.Clock();
+
+function tick(dt) {
+  const S = dt * 60;
+
+  // Falling words
+  for (let i = falling.length - 1; i >= 0; i--) {
+    const g = falling[i];
+    if (g.userData.dragging) continue;
+    g.userData.vy = Math.max(g.userData.vy - GRAVITY * S, VTERM);
+    g.position.y += g.userData.vy * S;
+    if (g.position.y <= FLOOR_Y) land(g);
+  }
+
+  // Fade settled words
+  for (let i = settled.length - 1; i >= 0; i--) {
+    const s = settled[i];
+    s.age += dt;
+    if (s.age > s.fadeAfter) {
+      const tm = s.mesh.userData.textMesh;
+      if (tm?.material) {
+        tm.material.opacity -= 0.011 * S;
+        if (tm.material.opacity <= 0) {
+          removeMesh(s.mesh);
+          settled.splice(i, 1);
+        }
+      }
+    }
+  }
+
+  // Particles
+  for (let i = ptcls.length - 1; i >= 0; i--) {
+    const p = ptcls[i];
+    const u = p.userData;
+    u.life -= 0.022 * S;
+    p.position.x += u.vx * S;
+    p.position.y += u.vy * S;
+    p.position.z += u.vz * S;
+    u.vy -= 0.003 * S;
+    p.material.opacity = Math.max(0, u.life);
+    if (u.life <= 0) {
+      scene.remove(p);
+      p.geometry.dispose();
+      p.material.dispose();
+      ptcls.splice(i, 1);
+    }
+  }
+}
+
+// ── Font load → start ─────────────────────────────────────────────────────────
+new FontLoader().load(
+  'https://unpkg.com/three@0.160.0/examples/fonts/helvetiker_regular.typeface.json',
+  f => {
+    font = f;
+    for (let i = 0; i < 4; i++) setTimeout(spawnWord, i * 800);
+    setInterval(spawnWord, 2600);
+  }
+);
+
+// ── Render loop ────────────────────────────────────────────────────────────────
+function loop() {
+  requestAnimationFrame(loop);
+  const dt = Math.min(clock.getDelta(), 0.1);
+  tick(dt);
+  if (controls.enabled) controls.update();
+  renderer.render(scene, cam);
+}
+loop();
+
+window.addEventListener('resize', () => {
+  cam.aspect = innerWidth / innerHeight;
+  cam.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
